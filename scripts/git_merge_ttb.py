@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
 import os
+import re
+import shutil
 import subprocess
 import tabulate
 import logging
@@ -44,12 +46,15 @@ class GitRepo(object):
         subprocess.call(
             ["git", "config", "user.email", self._email], stdout=open(os.devnull, "wb")
         )
+        subprocess.call(
+            ["git", "config", "core.autocrlf", "false"], stdout=open(os.devnull, "wb")
+        )
         return self
 
     def __exit__(self, *args, **kwargs):
         self._logger.info("Closing Git repository and deleting.")
         os.chdir(self._root)
-        subprocess.call(["rm", "-rf", self._dir_name], stdout=open(os.devnull, "wb"))
+        shutil.rmtree(self._dir_name, ignore_errors=True)
 
     def switch_branch(self, branch_name, new=False):
         self._logger.info("Switching to branch '%s'", branch_name)
@@ -72,7 +77,7 @@ class GitRepo(object):
 
     def get_conflicts(self, branch_name) -> str:
         self._logger.info("Finding conflicts after attempted merge")
-        with open(self._ttb_file) as F:
+        with open(self._ttb_file, newline="") as F:
             _lines = F.readlines()
             if "<<<<" not in "".join(_lines):
                 self._logger.info("No Conflicts Found")
@@ -102,7 +107,7 @@ class GitRepo(object):
 
     def get_result(self) -> str:
         self._logger.info("Retrieving combined TTB file")
-        with open(self._ttb_file) as F:
+        with open(self._ttb_file, newline="") as F:
             return "\n".join(F.readlines())
 
     def commit(self, message, include="*.ttb"):
@@ -134,7 +139,7 @@ class GitTTBMerge(object):
         if branch_name:
             subprocess.call(["git", "checkout", branch_name])
         count = subprocess.check_output(
-            ["git log", "--follow -- " + self._ttb_file], text=True, shell=True
+            ["git", "log", "--follow", "--", self._ttb_file], text=True
         )
         count = sum("Date: " in i for i in count.split("\n"))
         if branch_name:
@@ -148,8 +153,8 @@ class GitTTBMerge(object):
 
     def _check_latest_commit_automated(self):
         _user = subprocess.check_output(
-            ["git log", "-1 --pretty=format:'%an'"], text=True, shell=True
-        )
+            ["git", "log", "-1", "--pretty=format:%an"], text=True
+        ).strip()
         if _user == "Automated Commit: ROS CI":
             print("Latest commit is automated, cancelling run.")
             exit(0)
@@ -164,12 +169,35 @@ class GitTTBMerge(object):
                 + "'."
             )
 
-        with open(self._ttb_file) as f:
-            _line = f.readlines()[0]
+        with open(self._ttb_file, newline="") as f:
+            _line = f.readlines()[0].rstrip("\r\n")
 
-        _lines = "\n".join([f"{i}NULL" for i in _line.split("\x00")])
+        return self._encode_ttb(_line)
 
-        return "\n".join([f"{i}COMMA" for i in _lines.split(",")])
+    @staticmethod
+    def _encode_ttb(text: str) -> str:
+        """Make a binary-ish TTB file mergeable as text without losing data."""
+        parts = re.split(r"([\x00,])", text)
+        lines = []
+        for i in range(0, len(parts), 2):
+            chunk = parts[i]
+            delimiter = parts[i + 1] if i + 1 < len(parts) else ""
+            marker = {"\x00": "NULL", ",": "COMMA"}.get(delimiter, "")
+            lines.append(chunk + marker)
+        return "\n".join(lines)
+
+    @staticmethod
+    def _decode_ttb(text: str) -> str:
+        """Undo _encode_ttb, preserving the exact delimiter sequence."""
+        reconstructed = []
+        for line in text.split("\n"):
+            if line.endswith("COMMA"):
+                reconstructed.append(line[:-5] + ",")
+            elif line.endswith("NULL"):
+                reconstructed.append(line[:-4] + "\x00")
+            else:
+                reconstructed.append(line)
+        return "".join(reconstructed)
 
     def _get_source_node_commit(self, master_branch: str = "master") -> str:
         _commit_id = subprocess.check_output(
@@ -186,7 +214,7 @@ class GitTTBMerge(object):
             ["git", "checkout", self._current_branch], stdout=open(os.devnull, "wb")
         )
 
-    def _get_version(self, branch_name: str | None) -> list[str]:
+    def _get_version(self, branch_name: str | None = None) -> str:
         if branch_name:
             subprocess.call(
                 ["git", "checkout", branch_name], stdout=open(os.devnull, "wb")
@@ -199,8 +227,7 @@ class GitTTBMerge(object):
         return _version
 
     def _rebuild(self, output_str: str) -> str:
-        output_str = output_str.replace("NULL", "\x00").replace("COMMA", ",")
-        return output_str.replace("\n", "")
+        return self._decode_ttb(output_str)
 
     def attempt_merge(self):
         self._checkout_commit_to_branch(self._get_source_node_commit())
@@ -221,21 +248,21 @@ class GitTTBMerge(object):
         _return_status = 0
 
         with GitRepo() as g:
-            with open("temp.ttb", "w") as f:
+            with open("temp.ttb", "w", newline="") as f:
                 f.write(_versions["fork"])
 
             g.commit("Initial version before divergence")
 
             g.switch_branch("dev", new=True)
 
-            with open("temp.ttb", "w") as f:
+            with open("temp.ttb", "w", newline="") as f:
                 f.write(_versions["dev"])
 
             g.commit("Development updates applied")
 
             g.switch_branch("master")
 
-            with open("temp.ttb", "w") as f:
+            with open("temp.ttb", "w", newline="") as f:
                 f.write(_versions["master"])
 
             g.commit("Master branch updates applied")
@@ -246,31 +273,38 @@ class GitTTBMerge(object):
 
             g.merge("dev")
 
-            _return_status, _result = g.get_conflicts(self._current_branch)
+            _result = g.get_conflicts(self._current_branch)
+            _return_status = 1 if "**Merge Conflicts Found**" in _result else 0
 
             if _return_status == 0:
-                _output = g.get_result()[0]
+                _output = g.get_result()
 
         subprocess.call(
             ["git", "branch", "-D", "temp_branch"], stdout=open(os.devnull, "wb")
         )
 
-        os.mkdir("mr_check_output")
+        os.makedirs("mr_check_output", exist_ok=True)
         with open("mr_check_output/mr-result.md", "w") as f:
             _result += "\n\n**Differences**\n```diff\n" + _diff + "\n```\n\n"
             f.write(_result)
 
         if _return_status == 0:
+            output_path = (
+                os.path.join(
+                    os.path.dirname(self._ttb_file),
+                    "merge_test_" + os.path.basename(self._ttb_file),
+                )
+                if self._no_overwrite
+                else self._ttb_file
+            )
             with open(
-                (
-                    f"merge_test_{self._ttb_file}"
-                    if self._no_overwrite
-                    else self._ttb_file
-                ),
+                output_path,
                 "w",
+                newline="",
             ) as f:
                 f.write(self._rebuild(_output))
-                subprocess.call(["git", "config", "user.name", '"github-actions"'])
+            if not self._no_overwrite:
+                subprocess.call(["git", "config", "user.name", "github-actions"])
                 subprocess.call(
                     ["git", "config", "user.email", "github-actions@github.com"]
                 )
@@ -280,13 +314,12 @@ class GitTTBMerge(object):
                         "git",
                         "commit",
                         "-m",
-                        '"Automated Commit: Merge of file '
-                        + "'{}' from branch '{}'\"".format(
+                        "Automated Commit: Merge of file '{}' from branch '{}'".format(
                             self._ttb_file, self._current_branch
                         ),
                     ]
                 )
-                subprocess.check_output(["git log", "-1"], shell=True)
+                subprocess.check_output(["git", "log", "-1"], text=True)
                 subprocess.call(
                     ["git", "push", "origin", self._current_branch],
                     stdout=open(os.devnull, "wb"),
